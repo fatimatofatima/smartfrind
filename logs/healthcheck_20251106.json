@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "/opt/smartfrind/app/healthcheck.py", line 3, in <module>
+    from smartfrind.core import init_db, connect, system_monitor
+ImportError: cannot import name 'init_db' from 'smartfrind.core' (/opt/smartfrind/app/smartfrind/core.py)

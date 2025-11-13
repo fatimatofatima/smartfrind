@@ -1,0 +1,13 @@
+/etc/smartfrind.env
+/opt/smartfrind/app/smartfrind_api.py
+/opt/smartfrind/app/smartfrind_bot.py
+/opt/smartfrind/bin/
+/opt/smartfrind/app/.seed/
+/var/lib/smartfrind/
+/var/log/smartfrind/
+/etc/systemd/system/smartfrind-api.service
+/etc/systemd/system/smartfrind-bot.service
+/etc/systemd/system/smartfrind-guard.service
+/etc/systemd/system/smartfrind-guard.timer
+/etc/systemd/system/smartfrind-bot.path
+/etc/systemd/journald.conf.d/smartfrind.conf

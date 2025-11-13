@@ -1,0 +1,21 @@
+[Unit]
+Description=SmartFrind API
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/opt/smartfrind/.env
+Environment=PYTHONPATH=/opt/smartfrind/app
+WorkingDirectory=/opt/smartfrind
+ExecStart=/opt/smartfrind/venv/bin/python -m smartfrind.api
+Restart=always
+RestartSec=2
+User=root
+Group=root
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

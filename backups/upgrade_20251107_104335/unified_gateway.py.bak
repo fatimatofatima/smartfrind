@@ -1,0 +1,124 @@
+from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
+import sqlite3, os, random
+
+app = FastAPI(title="SmartFrind Upgraded", version="2.1.0")
+
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_credentials=True,
+    allow_methods=["*"], allow_headers=["*"],
+)
+
+DB_PATH = os.getenv("SF_DB", "/var/lib/smartfrind/smartfrind.db")
+
+def _conn():
+    return sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
+
+def _table_exists(conn, name):
+    try:
+        cur = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,))
+        return cur.fetchone() is not None
+    except Exception:
+        return False
+
+@app.get("/")
+def root():
+    return {
+        "message": "SmartFrind API - النسخة المحدثة",
+        "status": "active", "version": "2.1.0",
+        "endpoints": ["/ping","/health","/ask","/search","/categories","/memory/stats"]
+    }
+
+@app.get("/ping")
+def ping():
+    return {"pong": True, "v": "2.1.0"}
+
+@app.get("/health")
+def health():
+    try:
+        c=_conn()
+        ok=_table_exists(c,"ai_memory")
+        count=0
+        if ok:
+            count=c.execute("SELECT COUNT(*) FROM ai_memory").fetchone()[0]
+        c.close()
+        return {"status":"ok" if ok else "degraded","memory_entries":count,"db":DB_PATH}
+    except Exception as e:
+        return {"status":"error","error":str(e),"db":DB_PATH}
+
+@app.get("/ask")
+def ask(q: str = Query(..., description="السؤال")):
+    try:
+        c=_conn()
+        if not _table_exists(c,"ai_memory"):
+            c.close()
+            return {"answer":"الذاكرة غير مهيأة بعد.","source":"fallback","confidence":"low"}
+        cur=c.cursor()
+        cur.execute("""
+            SELECT question, answer, category FROM ai_memory
+            WHERE (question LIKE ? OR answer LIKE ? OR category LIKE ?)
+            ORDER BY
+              CASE WHEN question LIKE ? THEN 1
+                   WHEN answer LIKE ? THEN 2
+                   ELSE 3 END
+            LIMIT 3
+        """,(f'%{q}%',f'%{q}%',f'%{q}%',f'%{q}%',f'%{q}%'))
+        rows=cur.fetchall()
+        c.close()
+        if rows:
+            q1,a1,c1=random.choice(rows)
+            return {"answer":a1,"source":"memory","category":c1,"confidence":"high","results_count":len(rows)}
+        return {"answer":"🧠 لم أجد إجابة في الذاكرة. جرّب صياغة أخرى.","source":"fallback","confidence":"low"}
+    except Exception as e:
+        return {"answer":"تعذر المعالجة الآن.","error":str(e),"source":"error","confidence":"low"}
+
+@app.get("/memory/stats")
+def memory_stats():
+    try:
+        c=_conn()
+        if not _table_exists(c,"ai_memory"):
+            c.close()
+            return {"status":"degraded","total_entries":0,"categories":{}}
+        cur=c.cursor()
+        cur.execute("SELECT COUNT(*) FROM ai_memory"); total=cur.fetchone()[0]
+        cur.execute("SELECT category, COUNT(*) FROM ai_memory GROUP BY category")
+        cats=dict(cur.fetchall())
+        c.close()
+        size=os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
+        return {"status":"healthy","total_entries":total,"categories":cats,"database_size":size}
+    except Exception as e:
+        return {"status":"error","error":str(e)}
+
+@app.get("/search")
+def search(query: str = Query(...), limit: int = 10):
+    try:
+        c=_conn()
+        if not _table_exists(c,"ai_memory"):
+            c.close()
+            return {"query":query,"results":[],"count":0}
+        cur=c.cursor()
+        cur.execute("""
+            SELECT question, answer, category FROM ai_memory
+            WHERE (question LIKE ? OR answer LIKE ? OR category LIKE ?)
+            LIMIT ?
+        """,(f'%{query}%',f'%{query}%',f'%{query}%',limit))
+        rows=[{"question":q,"answer":a,"category":cat} for q,a,cat in cur.fetchall()]
+        c.close()
+        return {"query":query,"results":rows,"count":len(rows)}
+    except Exception as e:
+        return {"query":query,"results":[],"count":0,"error":str(e)}
+
+@app.get("/categories")
+def categories():
+    try:
+        c=_conn()
+        if not _table_exists(c,"ai_memory"):
+            c.close()
+            return {"categories":[],"count":0}
+        cur=c.cursor()
+        cur.execute("SELECT DISTINCT category FROM ai_memory WHERE category IS NOT NULL")
+        data=[r[0] for r in cur.fetchall()]
+        c.close()
+        return {"categories":data,"count":len(data)}
+    except Exception as e:
+        return {"categories":[],"count":0,"error":str(e)}

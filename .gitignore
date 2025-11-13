@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+build/ dist/ .dist/
+venv/ .cache/ *.cache/
+logs/ backups/ data/
+*.log *.pid
+secure/ .env
+*.key *.pem
+*.tar *.tar.* *.sha256

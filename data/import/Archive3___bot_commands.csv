@@ -1,0 +1,11 @@
+name,description,intent
+weather,Get current weather information,information
+translate,Translate text between languages,utility
+reminder,Set a reminder,productivity
+search,Search the web,information
+calculate,Perform calculations,utility
+schedule,Schedule meetings or events,productivity
+notes,Take and manage notes,productivity
+news,Get latest news,information
+time,Check current time,utility
+files,Manage files and documents,productivity

@@ -1,0 +1,12 @@
+method,path,summary,auth
+GET,/health,Check system health,none
+POST,/ask,Ask a question,api_key
+POST,/ingest,Ingest new knowledge,api_key
+POST,/exec,Execute a command,api_key
+GET,/status,Get system status,none
+POST,/import/csv,Import CSV data,api_key
+GET,/kb/search,Search knowledge base,none
+POST,/mem/add,Add memory,api_key
+GET,/mem/find,Find memories,none
+GET,/router/commands,List bot commands,none
+POST,/router/resolve,Resolve text to commands,none

@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+import os, time, threading, json, re, unicodedata, sqlite3
+from typing import List, Dict, Any
+from fastapi import FastAPI, Request, HTTPException, Query, Response
+from .ask_compat import router as ask_router
+from .ask_compat import router as ask_router
+from pydantic import BaseModel
+
+# ذاكرة بسيطة مع FTS5
+DB_PATH = os.getenv("SMARTFRIND_DB", "/var/lib/smartfrind/smart_memory.db")
+
+_AR_MAP = str.maketrans({
+    "أ":"ا","إ":"ا","آ":"ا","ى":"ي","ؤ":"و","ئ":"ي","ة":"ه","ـ":"",
+    "٠":"0","١":"1","٢":"2","٣":"3","٤":"4","٥":"5","٦":"6","٧":"7","٨":"8","٩":"9",
+})
+
+def _norm(s: str) -> str:
+    s = s or ""
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.translate(_AR_MAP).lower()
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+def _fts_sanitize(q: str) -> str:
+    tokens = re.findall(r"[\w]+", _norm(q))
+    return " ".join(tokens)
+
+def _conn():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    return conn
+
+def _init():
+    c = _conn()
+    x = c.cursor()
+    x.execute("""CREATE TABLE IF NOT EXISTS ai_memory(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT DEFAULT 'default',
+      user_input TEXT NOT NULL,
+      ai_response TEXT,
+      category TEXT,
+      importance INTEGER DEFAULT 1,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    x.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS ai_memory_fts
+      USING fts5(user_input, ai_response, category, content='ai_memory', content_rowid='id',
+                 tokenize='unicode61')""")
+    x.execute("""CREATE TRIGGER IF NOT EXISTS ai_memory_ai AFTER INSERT ON ai_memory BEGIN
+      INSERT INTO ai_memory_fts(rowid,user_input,ai_response,category)
+      VALUES (new.id, new.user_input, COALESCE(new.ai_response,''), COALESCE(new.category,'')); END;""")
+    x.execute("""CREATE TRIGGER IF NOT EXISTS ai_memory_ad AFTER DELETE ON ai_memory BEGIN
+      INSERT INTO ai_memory_fts(ai_memory_fts,rowid,user_input,ai_response,category)
+      VALUES('delete', old.id, old.user_input, COALESCE(old.ai_response,''), COALESCE(old.category,'')); END;""")
+    x.execute("""CREATE TRIGGER IF NOT EXISTS ai_memory_au AFTER UPDATE ON ai_memory BEGIN
+      INSERT INTO ai_memory_fts(ai_memory_fts,rowid,user_input,ai_response,category)
+      VALUES('delete', old.id, old.user_input, COALESCE(old.ai_response,''), COALESCE(old.category,'')); 
+      INSERT INTO ai_memory_fts(rowid,user_input,ai_response,category)
+      VALUES (new.id, new.user_input, COALESCE(new.ai_response,''), COALESCE(new.category,'')); END;""")
+    x.execute("CREATE INDEX IF NOT EXISTS idx_ai_memory_created ON ai_memory(created_at DESC)")
+    x.execute("CREATE INDEX IF NOT EXISTS idx_ai_memory_cat ON ai_memory(category)")
+    c.commit(); c.close()
+
+_init()
+
+class Memory:
+    def learn(self, item: Dict[str, Any]) -> int:
+        with _conn() as c:
+            cur = c.execute(
+                "INSERT INTO ai_memory(user_id,user_input,ai_response,category,importance) VALUES(?,?,?,?,?)",
+                (item.get("user_id","default"), item["user_input"], item.get("ai_response",""),
+                 item.get("category","general"), int(item.get("importance",1)))
+            )
+            return int(cur.lastrowid)
+    
+    def learn_batch(self, items: List[Dict[str,Any]]) -> int:
+        for it in items: self.learn(it)
+        return len(items)
+    
+    def recall(self, limit: int) -> List[Dict[str,Any]]:
+        with _conn() as c:
+            rows = c.execute(
+              "SELECT id,user_input,ai_response,category,importance,created_at FROM ai_memory ORDER BY id DESC LIMIT ?",
+              (int(limit),)
+            ).fetchall()
+            return [dict(r) for r in rows]
+    
+    def search(self, q: str, limit: int) -> List[Dict[str,Any]]:
+        if not (q or "").strip(): return self.recall(limit)
+        s = _fts_sanitize(q)
+        with _conn() as c:
+            rows = c.execute(
+              "SELECT m.id,m.user_input,m.ai_response,m.category,m.importance,m.created_at "
+              "FROM ai_memory m JOIN ai_memory_fts f ON m.id=f.rowid WHERE f MATCH ? "
+              "ORDER BY m.id DESC LIMIT ?",
+              (s, int(limit))
+            ).fetchall()
+            return [dict(r) for r in rows]
+    
+    def stats(self) -> Dict[str,Any]:
+        with _conn() as c:
+            t = c.execute("SELECT COUNT(*) FROM ai_memory").fetchone()[0]
+            k = c.execute("SELECT COUNT(DISTINCT COALESCE(category,'')) FROM ai_memory").fetchone()[0]
+            return {"total_memories": int(t), "categories_count": int(k), "status": "active"}
+    
+    def export_jsonl(self, limit: int) -> str:
+        data = self.recall(limit)[::-1]
+        return "\n".join(json.dumps(d, ensure_ascii=False) for d in data)
+
+memory = Memory()
+
+APP_VER = "9.1-unified"
+app = FastAPI(title="SmartFrind Unified Gateway", version=APP_VER, docs_url="/docs", redoc_url=None)
+app.include_router(ask_router)
+app.include_router(ask_router)
+
+# أمان: مفتاح اختياري + سماح localhost دائماً
+def require_key(req: Request):
+    p = req.url.path
+    if p in ("/ping","/health","/metrics"): return
+    host = (req.client.host if req.client else None)
+    if host in ("127.0.0.1","::1"): return
+    api_key = os.getenv("SMARTFRIND_API_KEY","")
+    if not api_key: return
+    if req.headers.get("X-API-Key","") != api_key:
+        raise HTTPException(401,"API key invalid")
+
+# معدل طلبات بسيط لكل IP
+RATE = int(os.getenv("SF_RATE_PER_MIN","120"))
+POST_RATE = int(os.getenv("SF_POST_RATE_PER_MIN","60"))
+_b = {}; _lock = threading.Lock()
+
+def rate_limit(req: Request, is_post: bool=False):
+    key = (req.client.host if req.client else "unknown")
+    cap = POST_RATE if is_post else RATE
+    with _lock:
+        count, ts = _b.get(key, (0, int(time.time()/60)))
+        now = int(time.time()/60)
+        if now != ts: count, ts = 0, now
+        count += 1
+        _b[key] = (count, ts)
+        if count > cap: raise HTTPException(429,"rate limit")
+
+# نماذج
+class LearnItem(BaseModel):
+    user_input: str
+    ai_response: str = ""
+    category: str = "general"
+    importance: int = 1
+    user_id: str = "default"
+
+class LearnBatch(BaseModel):
+    items: List[LearnItem]
+
+# قياس
+REQS=0; ERRS=0; PATHS: Dict[str,int]={}
+
+@app.middleware("http")
+async def _mid(req: Request, call_next):
+    global REQS, ERRS
+    REQS += 1; PATHS[req.url.path]=PATHS.get(req.url.path,0)+1
+    try:
+        require_key(req)
+        rate_limit(req, is_post=(req.method=="POST"))
+        return await call_next(req)
+    except HTTPException:
+        ERRS += 1; raise
+    except Exception:
+        ERRS += 1; raise
+
+# Core v1
+@app.get("/ping")
+def ping(): return {"status":"ok","version":APP_VER}
+
+@app.get("/health")
+def health(): return {"status":"healthy","version":APP_VER,"memory":memory.stats()}
+
+@app.post("/v1/learn")
+def v1_learn(item: LearnItem): return {"status":"success","id":memory.learn(item.dict())}
+
+@app.post("/v1/learn-batch")
+def v1_learn_batch(batch: LearnBatch): return {"status":"success","inserted":memory.learn_batch([i.dict() for i in batch.items])}
+
+@app.get("/v1/recall")
+def v1_recall(limit: int = Query(20, ge=1, le=1000)):
+    res = memory.recall(limit); return {"status":"success","query":"","results_found":len(res),"results":res}
+
+@app.get("/v1/search")
+def v1_search(q: str = Query(""), limit: int = Query(20, ge=1, le=1000)):
+    res = memory.search(q, limit); return {"status":"success","query":q,"results_found":len(res),"results":res}
+
+@app.get("/v1/stats")
+def v1_stats(): return {"status":"success","stats":memory.stats()}
+
+@app.get("/v1/export")
+def v1_export(fmt: str = Query("jsonl"), limit: int = Query(1000, ge=1, le=100000)):
+    if fmt != "jsonl": raise HTTPException(400,"only jsonl")
+    return Response(memory.export_jsonl(limit), media_type="application/x-ndjson")
+
+# "قدرات متقدمة" خفيفة داخل نفس الخدمة (بدون تبعيات خارجية)
+@app.post("/v2/analyze")
+def v2_analyze(text: str):
+    t = _norm(text)
+    tokens = re.findall(r"[\w]+", t)
+    lang_hint = "ar" if re.search(r"[\u0600-\u06FF]", text) else "en"
+    return {"status":"success","lang":lang_hint,"length":len(text),"tokens":len(tokens)}
+
+@app.get("/v2/insights")
+def v2_insights():
+    with _conn() as c:
+        rows = c.execute("SELECT category, COUNT(*) c FROM ai_memory GROUP BY category ORDER BY c DESC LIMIT 10").fetchall()
+        return {"status":"success","top_categories":[dict(r) for r in rows]}
+
+# نسخ احتياطي بسيط لقاعدة البيانات (محلي فقط)
+@app.post("/v2/backup")
+def v2_backup(req: Request):
+    host = (req.client.host if req.client else None)
+    if host not in ("127.0.0.1","::1"): raise HTTPException(403,"local only")
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    out = f"/opt/smartfrind/backups/backup_{ts}.tgz"
+    os.makedirs("/opt/smartfrind/backups", exist_ok=True)
+    rc = os.system(f"tar -czf {out} -C / var/lib/smartfrind/smart_memory.db >/dev/null 2>&1")
+    if rc != 0: raise HTTPException(500,"backup failed")
+    return {"status":"success","file":out}
+
+@app.get("/metrics")
+def metrics():
+    lines = [
+        "# HELP sf_requests_total Total requests.",
+        "# TYPE sf_requests_total counter",
+        f"sf_requests_total {REQS}",
+        "# HELP sf_errors_total Total errors.",
+        "# TYPE sf_errors_total counter",
+        f"sf_errors_total {ERRS}",
+    ]
+    for p,c in PATHS.items():
+        lines.append(f'sf_path_requests_total{{path="{p}"}} {c}')
+    return Response("\n".join(lines), media_type="text/plain; version=0.0.4")
+
+# ====== ASK ENDPOINT ======
+@app.get("/ask")
+@app.post("/ask")
+def ask_endpoint(q: str = None, data: dict = None):
+    """واجهة /ask المتوافقة"""
+    try:
+        # استخلاص السؤال
+        question = q
+        if not question and data:
+            question = data.get('question') or data.get('q', '')
+        
+        if not question:
+            return {"ok": False, "error": "لم يتم تقديم سؤال"}
+        
+        # استخدام الذاكرة الواعية
+        results = memory.search(question, limit=3)
+        
+        if results:
+            answer = results[0].get('ai_response') or results[0].get('user_input', '')
+            return {
+                "ok": True,
+                "answer": answer[:500],
+                "source": "memory",
+                "results_count": len(results)
+            }
+        else:
+            return {
+                "ok": True,
+                "answer": "لم أجد معلومات عن هذا السؤال في ذاكرتي.",
+                "source": "fallback", 
+                "results_count": 0
+            }
+            
+    except Exception as e:
+        return {
+            "ok": False,
+            "error": f"حدث خطأ: {str(e)}"
+        }
+
+from .ask_compat import router as ask_router
+app.include_router(ask_router)

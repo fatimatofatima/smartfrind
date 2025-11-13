@@ -1,0 +1,17 @@
+{
+  "status": "healthy",
+  "tables": {
+    "knowledge_base": 0,
+    "interactions": 0,
+    "users": 1
+  },
+  "system": {
+    "status": "healthy",
+    "timestamp": "2025-11-03T08:08:37.477789",
+    "stats": {
+      "knowledge_items": 0,
+      "total_interactions": 0,
+      "uptime": "0:00:00.074740"
+    }
+  }
+}
